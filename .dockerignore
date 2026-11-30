@@ -5,3 +5,4 @@
 deploy
 __pycache__
 .venv
+gcp-vertex-key.json

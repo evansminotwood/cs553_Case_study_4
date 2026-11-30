@@ -9,3 +9,12 @@ APP_PORT=7860
 HF_TOKEN="${HF_TOKEN:-}"
 # Repo root (folder containing the Dockerfile)
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Extra credit: remote inference via Vertex AI (set INFERENCE_PROVIDER=hf to use Hugging Face)
+INFERENCE_PROVIDER="${INFERENCE_PROVIDER:-vertex}"
+VERTEX_PROJECT="${VERTEX_PROJECT:-cs553-cs4-516318}"
+VERTEX_LOCATION="${VERTEX_LOCATION:-global}"
+# Service account key for Vertex AI from Azure/AWS (see deploy/gcp_vertex_setup.sh)
+VERTEX_KEY_B64=""
+if [[ -f "${ROOT_DIR}/gcp-vertex-key.json" ]]; then
+  VERTEX_KEY_B64="$(base64 < "${ROOT_DIR}/gcp-vertex-key.json" | tr -d '\n')"
+fi

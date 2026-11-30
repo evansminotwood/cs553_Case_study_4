@@ -17,6 +17,11 @@ and AWS ECS (Fargate).
 | No nginx gateway, ngrok, Prometheus, or Grafana | Each cloud provides its own HTTPS ingress and a public URL. The `/metrics` (:8000) and node exporter (:9100) ports still run in the container but aren't exposed. |
 | Cloud Run `--max-instances 1` | Gradio keeps the login session in process memory, so a second instance would lose it. |
 
+## Extra credit: Vertex AI
+
+With `INFERENCE_PROVIDER=vertex`, which the deploy scripts set, remote inference goes to Vertex AI (`gemini-3.8-flash`)
+instead of the Hugging Face API. See [VERTEX_AI.md](VERTEX_AI.md) for the integration and a sample request and response.
+
 ## Deploy
 
 Put `HF_TOKEN=hf_...` in `.env` (gitignored). The token needs the **Make calls to Inference Providers** permission.

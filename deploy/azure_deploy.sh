@@ -31,24 +31,32 @@ az containerapp env show -n "$ENV_NAME" -g "$RG" -o none 2>/dev/null || \
 ACR_USER="$(az acr credential show -n "$ACR" --query username -o tsv)"
 ACR_PASS="$(az acr credential show -n "$ACR" --query 'passwords[0].value' -o tsv)"
 
-SECRET_ARGS=(); ENV_ARGS=()
+SECRETS=(); ENVS=()
 if [[ -n "$HF_TOKEN" ]]; then
-  SECRET_ARGS=(--secrets "hf-token=${HF_TOKEN}")
-  ENV_ARGS=(--env-vars "HF_TOKEN=secretref:hf-token")
+  SECRETS+=("hf-token=${HF_TOKEN}"); ENVS+=("HF_TOKEN=secretref:hf-token")
 fi
+# Vertex AI needs GCP credentials outside GCP: only switch to it when the key exists
+if [[ "$INFERENCE_PROVIDER" == "vertex" && -n "$VERTEX_KEY_B64" ]]; then
+  SECRETS+=("gcp-sa-key=${VERTEX_KEY_B64}"); ENVS+=("GCP_SA_KEY_B64=secretref:gcp-sa-key")
+  ENVS+=("INFERENCE_PROVIDER=vertex" "GOOGLE_CLOUD_PROJECT=${VERTEX_PROJECT}" "VERTEX_LOCATION=${VERTEX_LOCATION}")
+else
+  ENVS+=("INFERENCE_PROVIDER=hf")
+fi
+SECRET_ARGS=()
+if [[ ${#SECRETS[@]} -gt 0 ]]; then SECRET_ARGS=(--secrets "${SECRETS[@]}"); fi
 
 if az containerapp show -n "$APP_NAME" -g "$RG" -o none 2>/dev/null; then
-  if [[ -n "$HF_TOKEN" ]]; then
+  if [[ ${#SECRETS[@]} -gt 0 ]]; then
     az containerapp secret set -n "$APP_NAME" -g "$RG" "${SECRET_ARGS[@]}" -o none
   fi
-  az containerapp update -n "$APP_NAME" -g "$RG" --image "$IMAGE" ${ENV_ARGS[@]+"${ENV_ARGS[@]}"} -o none
+  az containerapp update -n "$APP_NAME" -g "$RG" --image "$IMAGE" --set-env-vars "${ENVS[@]}" -o none
 else
   az containerapp create -n "$APP_NAME" -g "$RG" --environment "$ENV_NAME" \
     --image "$IMAGE" \
     --registry-server "${ACR}.azurecr.io" --registry-username "$ACR_USER" --registry-password "$ACR_PASS" \
     --ingress external --target-port "$APP_PORT" \
     --cpu 0.5 --memory 1.0Gi --min-replicas 0 --max-replicas 1 \
-    ${SECRET_ARGS[@]+"${SECRET_ARGS[@]}"} ${ENV_ARGS[@]+"${ENV_ARGS[@]}"} -o none
+    ${SECRET_ARGS[@]+"${SECRET_ARGS[@]}"} --env-vars "${ENVS[@]}" -o none
 fi
 
 echo "Container App URL: https://$(az containerapp show -n "$APP_NAME" -g "$RG" --query properties.configuration.ingress.fqdn -o tsv)"

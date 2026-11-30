@@ -13,6 +13,14 @@ if PRODUCT_MODE not in ("api", "local"):
 
 LOCAL_MODEL = "Qwen/Qwen3-0.6B"
 REMOTE_MODEL = "openai/gpt-oss-20b"
+
+# CS4 extra credit: INFERENCE_PROVIDER=vertex sends remote requests to Vertex AI (Gemini)
+# instead of the Hugging Face Inference API.
+INFERENCE_PROVIDER = os.environ.get("INFERENCE_PROVIDER", "hf").strip().lower()
+VERTEX_MODEL = os.environ.get("VERTEX_MODEL", "gemini-3.8-flash")
+VERTEX_THINKING_HEADROOM = 2048
+if INFERENCE_PROVIDER == "vertex":
+    REMOTE_MODEL = f"Vertex AI {VERTEX_MODEL}"
 LOCAL_PRODUCT_URL = os.environ.get("LOCAL_PRODUCT_URL", "http://gateway/local/")
 METRICS_PORT = int(os.environ.get("METRICS_PORT", "8000"))
 APP_PORT = int(os.environ.get("APP_PORT", "7860"))
@@ -254,6 +262,88 @@ def _run_local(messages, max_tokens, temperature, top_p):
     return response
 
 
+_vertex_client = None
+
+
+def _get_vertex_client():
+    """Vertex AI client. Cloud Run uses its runtime service account (ADC); Azure/AWS
+    pass a service account key as base64 in GCP_SA_KEY_B64."""
+    global _vertex_client
+    if _vertex_client is None:
+        import base64
+        import json
+
+        from google import genai
+        from google.genai import types
+
+        credentials = None
+        if key_b64 := os.environ.get("GCP_SA_KEY_B64"):
+            from google.oauth2 import service_account
+
+            credentials = service_account.Credentials.from_service_account_info(
+                json.loads(base64.b64decode(key_b64)),
+                scopes=["https://www.googleapis.com/auth/cloud-platform"],
+            )
+        _vertex_client = genai.Client(
+            vertexai=True,
+            project=os.environ["GOOGLE_CLOUD_PROJECT"],
+            location=os.environ.get("VERTEX_LOCATION", "global"),
+            credentials=credentials,
+            http_options=types.HttpOptions(api_version="v1"),
+        )
+    return _vertex_client
+
+
+def _vertex_stream(messages, max_tokens, temperature, top_p):
+    from google.genai import types
+
+    system = "\n".join(m["content"] for m in messages if m["role"] == "system")
+    contents = [
+        types.Content(
+            role="model" if m["role"] == "assistant" else "user",
+            parts=[types.Part(text=m["content"])],
+        )
+        for m in messages
+        if m["role"] != "system"
+    ]
+    for chunk in _get_vertex_client().models.generate_content_stream(
+        model=VERTEX_MODEL,
+        contents=contents,
+        config=types.GenerateContentConfig(
+            system_instruction=system or None,
+            # Gemini's thinking tokens count against max_output_tokens (even at LOW they
+            # used ~95% of 256/512), cutting the answer off; give thinking its own headroom.
+            max_output_tokens=int(max_tokens) + VERTEX_THINKING_HEADROOM,
+            temperature=float(temperature),
+            top_p=float(top_p),
+            thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW),
+        ),
+    ):
+        if chunk.text:
+            yield chunk.text
+
+
+def _hf_stream(token, messages, max_tokens, temperature, top_p):
+    client = InferenceClient(
+        token=token,
+        model=REMOTE_MODEL,
+        timeout=15,
+    )
+    for chunk in client.chat_completion(
+        messages,
+        max_tokens=max_tokens,
+        stream=True,
+        temperature=temperature,
+        top_p=top_p,
+        # gpt-oss reasons before answering and that reasoning shares
+        # max_tokens; at the default effort it can use all of it.
+        extra_body={"reasoning_effort": "low"},
+    ):
+        choices = chunk.choices
+        if len(choices) and choices[0].delta.content:
+            yield choices[0].delta.content
+
+
 def respond(
     message,
     history: list[dict[str, str]],
@@ -278,12 +368,12 @@ def respond(
             return
 
         token = _resolve_token(hf_token)
-        if not token:
+        if not token and INFERENCE_PROVIDER != "vertex":
             REQUESTS.labels(PRODUCT_MODE, "remote", "no_token").inc()
             yield "⚠️ Please log in with your Hugging Face account first."
             return
 
-        print("[MODE] api (with automatic failover)")
+        print(f"[MODE] api via {INFERENCE_PROVIDER} (with automatic failover)")
 
         start = time.perf_counter()
         first_token_at = None
@@ -292,30 +382,14 @@ def respond(
             if simulate_remote_outage:
                 raise RuntimeError("Simulated remote outage (demo toggle enabled)")
 
-            client = InferenceClient(
-                token=token,
-                model=REMOTE_MODEL,
-                timeout=15,
-            )
+            if INFERENCE_PROVIDER == "vertex":
+                stream = _vertex_stream(messages, max_tokens, temperature, top_p)
+            else:
+                stream = _hf_stream(token, messages, max_tokens, temperature, top_p)
 
             response = ""
 
-            for chunk in client.chat_completion(
-                messages,
-                max_tokens=max_tokens,
-                stream=True,
-                temperature=temperature,
-                top_p=top_p,
-                # gpt-oss reasons before answering and that reasoning shares
-                # max_tokens; at the default effort it can use all of it.
-                extra_body={"reasoning_effort": "low"},
-            ):
-                choices = chunk.choices
-                token = ""
-
-                if len(choices) and choices[0].delta.content:
-                    token = choices[0].delta.content
-
+            for token in stream:
                 if token and first_token_at is None:
                     first_token_at = time.perf_counter()
                     TTFT.labels(PRODUCT_MODE, "remote").observe(first_token_at - start)

@@ -30,12 +30,22 @@ if ! aws iam get-role --role-name "$EXEC_ROLE" >/dev/null 2>&1; then
   sleep 10  # IAM propagation
 fi
 
-SECRETS_JSON="[]"
-if [[ -n "$HF_TOKEN" ]]; then
-  aws ssm put-parameter --name "/${APP_NAME}/HF_TOKEN" --type SecureString --value "$HF_TOKEN" --overwrite >/dev/null
+SECRETS=()
+ssm_secret() {  # store $2 in SSM as SecureString and expose it to the container as env var $1
+  aws ssm put-parameter --name "/${APP_NAME}/$1" --type SecureString --value "$2" --overwrite >/dev/null
+  SECRETS+=("{\"name\":\"$1\",\"valueFrom\":\"arn:aws:ssm:${AWS_REGION}:${ACCOUNT_ID}:parameter/${APP_NAME}/$1\"}")
+}
+if [[ -n "$HF_TOKEN" ]]; then ssm_secret HF_TOKEN "$HF_TOKEN"; fi
+# Vertex AI needs GCP credentials outside GCP: only switch to it when the key exists
+VERTEX_ENV=""
+if [[ "$INFERENCE_PROVIDER" == "vertex" && -n "$VERTEX_KEY_B64" ]]; then
+  ssm_secret GCP_SA_KEY_B64 "$VERTEX_KEY_B64"
+  VERTEX_ENV=",{\"name\":\"INFERENCE_PROVIDER\",\"value\":\"vertex\"},{\"name\":\"GOOGLE_CLOUD_PROJECT\",\"value\":\"${VERTEX_PROJECT}\"},{\"name\":\"VERTEX_LOCATION\",\"value\":\"${VERTEX_LOCATION}\"}"
+fi
+SECRETS_JSON="[$(IFS=,; echo "${SECRETS[*]-}")]"
+if [[ ${#SECRETS[@]} -gt 0 ]]; then
   aws iam put-role-policy --role-name "$EXEC_ROLE" --policy-name "${APP_NAME}-ssm" --policy-document \
     "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"ssm:GetParameters\",\"Resource\":\"arn:aws:ssm:${AWS_REGION}:${ACCOUNT_ID}:parameter/${APP_NAME}/*\"}]}"
-  SECRETS_JSON="[{\"name\":\"HF_TOKEN\",\"valueFrom\":\"arn:aws:ssm:${AWS_REGION}:${ACCOUNT_ID}:parameter/${APP_NAME}/HF_TOKEN\"}]"
 fi
 
 # --- Infrastructure role: lets ECS Express Mode create the ALB, target group, SGs, autoscaling ---
@@ -57,8 +67,7 @@ aws ecs create-cluster --cluster-name "$CLUSTER" >/dev/null
 # SPACE_HOST: the ALB terminates TLS, so Gradio's mock "Sign in" would redirect to http://
 # (which the ALB doesn't serve). With SPACE_HOST set, Gradio builds https://$SPACE_HOST/login/callback.
 container_json() {
-  local env="[]"
-  [[ -n "${1:-}" ]] && env="[{\"name\":\"SPACE_HOST\",\"value\":\"$1\"}]"
+  local env="[{\"name\":\"SPACE_HOST\",\"value\":\"${1:-}\"}${VERTEX_ENV}]"
   echo "{\"image\":\"${IMAGE}\",\"containerPort\":${APP_PORT},
    \"awsLogsConfiguration\":{\"logGroup\":\"/ecs/${APP_NAME}\",\"logStreamPrefix\":\"ecs\"},
    \"environment\":${env},\"secrets\":${SECRETS_JSON}}"

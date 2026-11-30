@@ -39,6 +39,7 @@ gcloud run deploy "$APP_NAME" \
   --image "$IMAGE" --region "$REGION" \
   --port "$APP_PORT" --cpu 1 --memory 512Mi \
   --min-instances 0 --max-instances 1 \
-  --allow-unauthenticated ${SECRET_ARGS[@]+"${SECRET_ARGS[@]}"}
+  --allow-unauthenticated ${SECRET_ARGS[@]+"${SECRET_ARGS[@]}"} \
+  --update-env-vars "INFERENCE_PROVIDER=${INFERENCE_PROVIDER},GOOGLE_CLOUD_PROJECT=${VERTEX_PROJECT},VERTEX_LOCATION=${VERTEX_LOCATION}"
 
 echo "Cloud Run URL: $(gcloud run services describe "$APP_NAME" --region "$REGION" --format='value(status.url)')"
