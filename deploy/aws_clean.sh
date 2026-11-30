@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 source "$(dirname "$0")/config.sh"
-export AWS_REGION="${AWS_REGION:-us-east-1}" AWS_PAGER=""
+export AWS_REGION="${AWS_REGION:-us-east-2}" AWS_PAGER=""
 CLUSTER="${APP_NAME}-cluster"
 aws ecs update-service --cluster "$CLUSTER" --service "$APP_NAME" --desired-count 0 >/dev/null || true
 aws ecs delete-service --cluster "$CLUSTER" --service "$APP_NAME" --force >/dev/null || true

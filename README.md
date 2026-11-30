@@ -28,6 +28,8 @@ Each script builds a `linux/amd64` image, pushes it to that cloud's own registry
 | Azure Container Apps | `az login` | `deploy/azure_deploy.sh` | `ALERT_EMAIL=... deploy/azure_budget.sh` | `deploy/azure_clean.sh` |
 | AWS ECS Fargate | `aws login` / `aws configure` | `deploy/aws_deploy.sh` | `ALERT_EMAIL=... deploy/aws_budget.sh` | `deploy/aws_clean.sh` |
 
+Regions: GCP `us-east1`. AWS `us-east-2`, because the account's organization policy denies every other region. Azure `northcentralus`, because Azure for Students only allows `canadacentral`, `northcentralus`, `belgiumcentral`, `norwayeast`, and `swedencentral`.
+
 | Cloud | Registry | Secret | Notes |
 |---|---|---|---|
 | Cloud Run | Artifact Registry, cleanup policy keeps 1 image (0.5 GB free tier) | Secret Manager | Scales to zero; HTTPS URL |

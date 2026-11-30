@@ -4,7 +4,8 @@
 set -euo pipefail
 source "$(dirname "$0")/config.sh"
 
-LOCATION="${AZ_LOCATION:-eastus}"
+# Azure for Students only allows: canadacentral northcentralus belgiumcentral norwayeast swedencentral
+LOCATION="${AZ_LOCATION:-northcentralus}"
 RG="${AZ_RG:-cs553-cs4-rg}"
 ENV_NAME="${APP_NAME}-env"
 SUB_ID="$(az account show --query id -o tsv)"

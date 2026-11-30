@@ -5,7 +5,7 @@ set -euo pipefail
 source "$(dirname "$0")/config.sh"
 
 PROJECT_ID="${PROJECT_ID:-$(gcloud config get-value project 2>/dev/null)}"
-REGION="${GCP_REGION:-us-central1}"
+REGION="${GCP_REGION:-us-east1}"
 REPO="${APP_NAME}"
 IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO}/${APP_NAME}:latest"
 
