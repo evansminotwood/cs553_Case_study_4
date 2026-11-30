@@ -8,7 +8,7 @@ PROJECT_NUMBER="$(gcloud projects describe "$PROJECT_ID" --format='value(project
 SA="github-deployer@${PROJECT_ID}.iam.gserviceaccount.com"
 POOL="github-pool"; PROVIDER="github-provider"
 
-gcloud services enable iamcredentials.googleapis.com sts.googleapis.com
+gcloud services enable iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com
 gcloud iam service-accounts describe "$SA" >/dev/null 2>&1 || \
   gcloud iam service-accounts create github-deployer --display-name "GitHub Actions deployer"
 for role in roles/run.admin roles/artifactregistry.writer roles/iam.serviceAccountUser; do
