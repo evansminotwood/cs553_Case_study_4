@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the image, push to ECR, run it as an ECS Fargate service with a public IP.
+# Build the image, push to ECR, run it as an ECS Express Mode service (HTTPS URL, managed ALB).
 # Prereq: aws configure (or aws configure sso / aws login) with an admin-capable user
 set -euo pipefail
 source "$(dirname "$0")/config.sh"
@@ -38,47 +38,50 @@ if [[ -n "$HF_TOKEN" ]]; then
   SECRETS_JSON="[{\"name\":\"HF_TOKEN\",\"valueFrom\":\"arn:aws:ssm:${AWS_REGION}:${ACCOUNT_ID}:parameter/${APP_NAME}/HF_TOKEN\"}]"
 fi
 
-# --- Logs + cluster + task definition ---
+# --- Infrastructure role: lets ECS Express Mode create the ALB, target group, SGs, autoscaling ---
+INFRA_ROLE="ecsInfrastructureRoleForExpressServices"
+if ! aws iam get-role --role-name "$INFRA_ROLE" >/dev/null 2>&1; then
+  aws iam create-role --role-name "$INFRA_ROLE" --assume-role-policy-document \
+    '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ecs.amazonaws.com"},"Action":"sts:AssumeRole"}]}' >/dev/null
+  aws iam attach-role-policy --role-name "$INFRA_ROLE" \
+    --policy-arn arn:aws:iam::aws:policy/service-role/AmazonECSInfrastructureRoleforExpressGatewayServices
+  sleep 15  # IAM propagation
+fi
+
+# --- Logs + cluster ---
 aws logs create-log-group --log-group-name "/ecs/${APP_NAME}" 2>/dev/null || true
 aws logs put-retention-policy --log-group-name "/ecs/${APP_NAME}" --retention-in-days 7
 aws ecs create-cluster --cluster-name "$CLUSTER" >/dev/null
 
-TASK_DEF=$(cat <<JSON
-{"family":"${APP_NAME}","networkMode":"awsvpc","requiresCompatibilities":["FARGATE"],
- "cpu":"256","memory":"512",
- "runtimePlatform":{"cpuArchitecture":"X86_64","operatingSystemFamily":"LINUX"},
- "executionRoleArn":"arn:aws:iam::${ACCOUNT_ID}:role/${EXEC_ROLE}",
- "containerDefinitions":[{"name":"${APP_NAME}","image":"${IMAGE}","essential":true,
-   "portMappings":[{"containerPort":${APP_PORT},"protocol":"tcp"}],
-   "secrets":${SECRETS_JSON},
-   "logConfiguration":{"logDriver":"awslogs","options":{"awslogs-group":"/ecs/${APP_NAME}","awslogs-region":"${AWS_REGION}","awslogs-stream-prefix":"ecs"}}}]}
-JSON
-)
-TASK_ARN=$(aws ecs register-task-definition --cli-input-json "$TASK_DEF" --query taskDefinition.taskDefinitionArn --output text)
-
-# --- Networking: default VPC, public subnets, SG open on the app port ---
-VPC_ID=$(aws ec2 describe-vpcs --filters Name=isDefault,Values=true --query 'Vpcs[0].VpcId' --output text)
-[[ "$VPC_ID" == "None" ]] && VPC_ID=$(aws ec2 create-default-vpc --query Vpc.VpcId --output text)
-SUBNETS=$(aws ec2 describe-subnets --filters Name=vpc-id,Values="$VPC_ID" Name=default-for-az,Values=true --query 'Subnets[].SubnetId' --output text | tr '\t' ',')
-SG_ID=$(aws ec2 describe-security-groups --filters Name=vpc-id,Values="$VPC_ID" Name=group-name,Values="${APP_NAME}-sg" --query 'SecurityGroups[0].GroupId' --output text)
-if [[ "$SG_ID" == "None" ]]; then
-  SG_ID=$(aws ec2 create-security-group --group-name "${APP_NAME}-sg" --description "${APP_NAME} public port" --vpc-id "$VPC_ID" --query GroupId --output text)
-  aws ec2 authorize-security-group-ingress --group-id "$SG_ID" --protocol tcp --port "$APP_PORT" --cidr 0.0.0.0/0 >/dev/null
-fi
-
-# --- Service ---
-STATUS=$(aws ecs describe-services --cluster "$CLUSTER" --services "$APP_NAME" --query 'services[0].status' --output text 2>/dev/null || echo NONE)
-if [[ "$STATUS" == "ACTIVE" ]]; then
-  aws ecs update-service --cluster "$CLUSTER" --service "$APP_NAME" --task-definition "$TASK_ARN" --force-new-deployment >/dev/null
+# --- ECS Express Mode service: HTTPS URL (*.ecs.<region>.on.aws) behind a managed ALB ---
+# SPACE_HOST: the ALB terminates TLS, so Gradio's mock "Sign in" would redirect to http://
+# (which the ALB doesn't serve). With SPACE_HOST set, Gradio builds https://$SPACE_HOST/login/callback.
+container_json() {
+  local env="[]"
+  [[ -n "${1:-}" ]] && env="[{\"name\":\"SPACE_HOST\",\"value\":\"$1\"}]"
+  echo "{\"image\":\"${IMAGE}\",\"containerPort\":${APP_PORT},
+   \"awsLogsConfiguration\":{\"logGroup\":\"/ecs/${APP_NAME}\",\"logStreamPrefix\":\"ecs\"},
+   \"environment\":${env},\"secrets\":${SECRETS_JSON}}"
+}
+endpoint_host() {
+  aws ecs describe-express-gateway-service --service-arn "$SERVICE_ARN" \
+    --query 'service.activeConfigurations[0].ingressPaths[0].endpoint' --output text 2>/dev/null | sed 's|^https://||'
+}
+SERVICE_ARN="arn:aws:ecs:${AWS_REGION}:${ACCOUNT_ID}:service/${CLUSTER}/${APP_NAME}"
+if aws ecs describe-express-gateway-service --service-arn "$SERVICE_ARN" >/dev/null 2>&1; then
+  aws ecs update-express-gateway-service --service-arn "$SERVICE_ARN" --primary-container "$(container_json "$(endpoint_host)")" >/dev/null
 else
-  aws ecs create-service --cluster "$CLUSTER" --service-name "$APP_NAME" \
-    --task-definition "$TASK_ARN" --desired-count 1 --launch-type FARGATE \
-    --network-configuration "awsvpcConfiguration={subnets=[${SUBNETS}],securityGroups=[${SG_ID}],assignPublicIp=ENABLED}" >/dev/null
+  aws ecs create-express-gateway-service --cluster "$CLUSTER" --service-name "$APP_NAME" \
+    --execution-role-arn "arn:aws:iam::${ACCOUNT_ID}:role/${EXEC_ROLE}" \
+    --infrastructure-role-arn "arn:aws:iam::${ACCOUNT_ID}:role/${INFRA_ROLE}" \
+    --primary-container "$(container_json)" --health-check-path "/" \
+    --cpu 256 --memory 512 \
+    --scaling-target '{"minTaskCount":1,"maxTaskCount":1}' >/dev/null
+  # The URL only exists after creation; redeploy once with SPACE_HOST set to it.
+  aws ecs wait services-stable --cluster "$CLUSTER" --services "$APP_NAME"
+  aws ecs update-express-gateway-service --service-arn "$SERVICE_ARN" --primary-container "$(container_json "$(endpoint_host)")" >/dev/null
 fi
 
 echo "Waiting for service to become stable (a few minutes)..."
 aws ecs wait services-stable --cluster "$CLUSTER" --services "$APP_NAME"
-TASK=$(aws ecs list-tasks --cluster "$CLUSTER" --service-name "$APP_NAME" --desired-status RUNNING --query 'taskArns[0]' --output text)
-ENI=$(aws ecs describe-tasks --cluster "$CLUSTER" --tasks "$TASK" --query "tasks[0].attachments[0].details[?name=='networkInterfaceId'].value" --output text)
-IP=$(aws ec2 describe-network-interfaces --network-interface-ids "$ENI" --query 'NetworkInterfaces[0].Association.PublicIp' --output text)
-echo "ECS URL: http://${IP}:${APP_PORT}"
+echo "ECS Express URL: https://$(endpoint_host)"

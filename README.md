@@ -34,7 +34,7 @@ Regions: GCP `us-east1`. AWS `us-east-2`, because the account's organization pol
 |---|---|---|---|
 | Cloud Run | Artifact Registry, cleanup policy keeps 1 image (0.5 GB free tier) | Secret Manager | Scales to zero; HTTPS URL |
 | Container Apps | ACR Basic (~$0.17/day, not free) | Container Apps secret (`secretref:`) | 0–1 replicas; HTTPS URL |
-| ECS Fargate | ECR, lifecycle policy keeps 1 image | SSM Parameter Store SecureString | 1 task (0.25 vCPU / 0.5 GB) with a public IP and no load balancer (an ALB costs ~$16/month), so the URL is `http://<ip>:7860` and the IP changes on redeploy |
+| ECS (Express Mode, Fargate) | ECR, lifecycle policy keeps 1 image | SSM Parameter Store SecureString | 1 task (0.25 vCPU / 0.5 GB) behind a managed ALB with an HTTPS URL (`*.ecs.us-east-2.on.aws`). `SPACE_HOST` is set to that hostname because the ALB terminates TLS and serves HTTPS only; without it, Gradio's "Sign in" redirect points to `http://` and fails. |
 
 Run locally:
 
