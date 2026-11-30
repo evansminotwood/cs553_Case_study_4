@@ -1,0 +1,56 @@
+# Blackjack Tutor: Case Study 4 (cloud container deployments)
+
+This is the **API product** from Case Study 3: the Case Study 1 Blackjack Tutor, Dockerized,
+with Prometheus metrics. It is deployed as a container to GCP Cloud Run, Azure Container Apps,
+and AWS ECS (Fargate).
+
+`app.py`, `Dockerfile`, and `entrypoint.sh` are unchanged from Case Study 3. The image is built with
+`--build-arg PRODUCT=api`, so it contains no torch or model weights (~155 MB) and listens on port 7860.
+
+## Changes for the cloud
+
+| Change | Why |
+|---|---|
+| `requirements-api.txt`: `huggingface_hub>=0.34,<1` → `>=1,<2` | HF now routes `openai/gpt-oss-20b` to the `coreweave` provider, which the 0.x client rejects (`Provider 'coreweave' not supported`). |
+| Only the `api` container is deployed | Cloud free tiers have no GPU, and the CPU Qwen image is several GB. "Use Local Model" and automatic failover depend on the CS3 `local` container (`LOCAL_PRODUCT_URL`), so they return an error here. The remote API path is the product. |
+| `HF_TOKEN` comes from each cloud's secret store | It was `secrets.env` on the VM in CS3. Outside a Space, Gradio's "Sign in" logs the visitor in as the owner of `HF_TOKEN`, as in CS3. |
+| No nginx gateway, ngrok, Prometheus, or Grafana | Each cloud provides its own HTTPS ingress and a public URL. The `/metrics` (:8000) and node exporter (:9100) ports still run in the container but aren't exposed. |
+| Cloud Run `--max-instances 1` | Gradio keeps the login session in process memory, so a second instance would lose it. |
+
+## Deploy
+
+Put `HF_TOKEN=hf_...` in `.env` (gitignored). The token needs the **Make calls to Inference Providers** permission.
+Each script builds a `linux/amd64` image, pushes it to that cloud's own registry, and stores the token in that cloud's secret store.
+
+| Cloud | Login | Deploy | Cost guard | Tear down |
+|---|---|---|---|---|
+| GCP Cloud Run | `gcloud auth login && gcloud config set project <ID>` | `deploy/gcp_deploy.sh` | `deploy/gcp_budget.sh` | `deploy/gcp_clean.sh` |
+| Azure Container Apps | `az login` | `deploy/azure_deploy.sh` | `ALERT_EMAIL=... deploy/azure_budget.sh` | `deploy/azure_clean.sh` |
+| AWS ECS Fargate | `aws login` / `aws configure` | `deploy/aws_deploy.sh` | `ALERT_EMAIL=... deploy/aws_budget.sh` | `deploy/aws_clean.sh` |
+
+| Cloud | Registry | Secret | Notes |
+|---|---|---|---|
+| Cloud Run | Artifact Registry, cleanup policy keeps 1 image (0.5 GB free tier) | Secret Manager | Scales to zero; HTTPS URL |
+| Container Apps | ACR Basic (~$0.17/day, not free) | Container Apps secret (`secretref:`) | 0–1 replicas; HTTPS URL |
+| ECS Fargate | ECR, lifecycle policy keeps 1 image | SSM Parameter Store SecureString | 1 task (0.25 vCPU / 0.5 GB) with a public IP and no load balancer (an ALB costs ~$16/month), so the URL is `http://<ip>:7860` and the IP changes on redeploy |
+
+Run locally:
+
+```bash
+docker build --platform linux/amd64 --build-arg PRODUCT=api -t blackjack-tutor .
+docker run --rm -p 7860:7860 --env-file .env blackjack-tutor   # http://localhost:7860
+```
+
+## CI/CD (GitHub Action → Cloud Run)
+
+`.github/workflows/deploy-cloud-run.yml` runs on every push to `main` that touches the app.
+It builds the image, pushes it to Artifact Registry, deploys it to Cloud Run, and smoke-tests the URL.
+It authenticates with Workload Identity Federation, so no JSON key is stored in GitHub.
+
+One-time setup, after `deploy/gcp_deploy.sh` has created the service:
+
+```bash
+GITHUB_REPO=evansminotwood/cs553_Case_study_4 deploy/gcp_github_setup.sh
+```
+
+Then add the two repo secrets it prints: `GCP_WIF_PROVIDER` and `GCP_DEPLOY_SA`.

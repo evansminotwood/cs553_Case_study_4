@@ -1,0 +1,50 @@
+name: Build & Deploy to Cloud Run
+
+on:
+  push:
+    branches: [main]
+    paths: ["app.py", "requirements.txt", "Dockerfile", ".github/workflows/deploy-cloud-run.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write   # needed for Workload Identity Federation (no long-lived keys)
+
+env:
+  REGION: us-central1
+  SERVICE: blackjack-tutor
+  REPO: blackjack-tutor
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_DEPLOY_SA }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Build and push image to Artifact Registry
+        run: |
+          IMAGE="${REGION}-docker.pkg.dev/${{ steps.auth.outputs.project_id }}/${REPO}/${SERVICE}"
+          echo "IMAGE=${IMAGE}" >> "$GITHUB_ENV"
+          gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
+          docker build --build-arg PRODUCT=api -t "${IMAGE}:${GITHUB_SHA}" -t "${IMAGE}:latest" .
+          docker push --all-tags "${IMAGE}"
+
+      - id: deploy
+        uses: google-github-actions/deploy-cloudrun@v2
+        with:
+          service: ${{ env.SERVICE }}
+          region: ${{ env.REGION }}
+          image: ${{ env.IMAGE }}:${{ github.sha }}
+
+      - name: Smoke test
+        run: |
+          echo "Deployed to ${{ steps.deploy.outputs.url }}"
+          curl -fsS -o /dev/null -w "HTTP %{http_code}\n" --retry 5 --retry-delay 5 "${{ steps.deploy.outputs.url }}/"
