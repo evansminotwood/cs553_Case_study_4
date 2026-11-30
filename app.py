@@ -265,25 +265,80 @@ def _run_local(messages, max_tokens, temperature, top_p):
 _vertex_client = None
 
 
+def _federated_gcp_credentials():
+    """Keyless GCP credentials for Azure/AWS via Workload Identity Federation.
+
+    The workload's own cloud identity (ECS task role / Container App managed identity)
+    is exchanged at Google STS for a token that impersonates GCP_WIF_SERVICE_ACCOUNT.
+    google-auth can't read ECS task credentials or the Container Apps identity endpoint
+    by itself, so small suppliers fetch them. Returns None when not configured (Cloud Run
+    uses its runtime service account through ADC)."""
+    import json
+    import urllib.request
+
+    source = os.environ.get("GCP_WIF_SOURCE", "").strip().lower()
+    if not source:
+        return None
+    common = dict(
+        audience=os.environ["GCP_WIF_AUDIENCE"],
+        service_account_impersonation_url=(
+            "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/"
+            f"{os.environ['GCP_WIF_SERVICE_ACCOUNT']}:generateAccessToken"
+        ),
+        scopes=["https://www.googleapis.com/auth/cloud-platform"],
+    )
+
+    if source == "aws":
+        from google.auth import aws
+
+        class EcsTaskRoleSupplier(aws.AwsSecurityCredentialsSupplier):
+            def get_aws_security_credentials(self, context, request):
+                uri = "http://169.254.170.2" + os.environ["AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"]
+                d = json.loads(urllib.request.urlopen(uri, timeout=5).read())
+                return aws.AwsSecurityCredentials(d["AccessKeyId"], d["SecretAccessKey"], d["Token"])
+
+            def get_aws_region(self, context, request):
+                return os.environ.get("AWS_REGION") or os.environ["AWS_DEFAULT_REGION"]
+
+        return aws.Credentials(
+            subject_token_type="urn:ietf:params:aws:token-type:aws4_request",
+            aws_security_credentials_supplier=EcsTaskRoleSupplier(),
+            **common,
+        )
+
+    if source == "azure":
+        from google.auth import identity_pool
+
+        class ManagedIdentitySupplier(identity_pool.SubjectTokenSupplier):
+            def get_subject_token(self, context, request):
+                url = (
+                    os.environ["IDENTITY_ENDPOINT"]
+                    + "?api-version=2019-08-01&resource=api://AzureADTokenExchange"
+                )
+                # User-assigned identity (Express environments don't support system-assigned)
+                if client_id := os.environ.get("AZURE_CLIENT_ID"):
+                    url += f"&client_id={client_id}"
+                req = urllib.request.Request(url, headers={"X-IDENTITY-HEADER": os.environ["IDENTITY_HEADER"]})
+                return json.loads(urllib.request.urlopen(req, timeout=5).read())["access_token"]
+
+        return identity_pool.Credentials(
+            subject_token_type="urn:ietf:params:oauth:token-type:jwt",
+            subject_token_supplier=ManagedIdentitySupplier(),
+            **common,
+        )
+
+    raise ValueError(f"GCP_WIF_SOURCE must be 'aws' or 'azure', got {source!r}")
+
+
 def _get_vertex_client():
     """Vertex AI client. Cloud Run uses its runtime service account (ADC); Azure/AWS
-    pass a service account key as base64 in GCP_SA_KEY_B64."""
+    use keyless Workload Identity Federation (see _federated_gcp_credentials)."""
     global _vertex_client
     if _vertex_client is None:
-        import base64
-        import json
-
         from google import genai
         from google.genai import types
 
-        credentials = None
-        if key_b64 := os.environ.get("GCP_SA_KEY_B64"):
-            from google.oauth2 import service_account
-
-            credentials = service_account.Credentials.from_service_account_info(
-                json.loads(base64.b64decode(key_b64)),
-                scopes=["https://www.googleapis.com/auth/cloud-platform"],
-            )
+        credentials = _federated_gcp_credentials()
         _vertex_client = genai.Client(
             vertexai=True,
             project=os.environ["GOOGLE_CLOUD_PROJECT"],

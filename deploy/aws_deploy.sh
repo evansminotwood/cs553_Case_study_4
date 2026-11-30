@@ -36,11 +36,20 @@ ssm_secret() {  # store $2 in SSM as SecureString and expose it to the container
   SECRETS+=("{\"name\":\"$1\",\"valueFrom\":\"arn:aws:ssm:${AWS_REGION}:${ACCOUNT_ID}:parameter/${APP_NAME}/$1\"}")
 }
 if [[ -n "$HF_TOKEN" ]]; then ssm_secret HF_TOKEN "$HF_TOKEN"; fi
-# Vertex AI needs GCP credentials outside GCP: only switch to it when the key exists
+# Vertex AI, keyless: the task role is federated to GCP (deploy/gcp_vertex_setup.sh).
+# The role needs no AWS permissions; it only gives the task an identity GCP can verify.
+if ! aws iam get-role --role-name "$AWS_TASK_ROLE" >/dev/null 2>&1; then
+  aws iam create-role --role-name "$AWS_TASK_ROLE" --assume-role-policy-document \
+    '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ecs-tasks.amazonaws.com"},"Action":"sts:AssumeRole"}]}' >/dev/null
+  sleep 10  # IAM propagation
+fi
+TASK_ROLE_ARN="arn:aws:iam::${ACCOUNT_ID}:role/${AWS_TASK_ROLE}"
 VERTEX_ENV=""
-if [[ "$INFERENCE_PROVIDER" == "vertex" && -n "$VERTEX_KEY_B64" ]]; then
-  ssm_secret GCP_SA_KEY_B64 "$VERTEX_KEY_B64"
-  VERTEX_ENV=",{\"name\":\"INFERENCE_PROVIDER\",\"value\":\"vertex\"},{\"name\":\"GOOGLE_CLOUD_PROJECT\",\"value\":\"${VERTEX_PROJECT}\"},{\"name\":\"VERTEX_LOCATION\",\"value\":\"${VERTEX_LOCATION}\"}"
+if [[ "$INFERENCE_PROVIDER" == "vertex" ]]; then
+  for kv in "INFERENCE_PROVIDER=vertex" "GOOGLE_CLOUD_PROJECT=${VERTEX_PROJECT}" "VERTEX_LOCATION=${VERTEX_LOCATION}" \
+            "GCP_WIF_SOURCE=aws" "GCP_WIF_AUDIENCE=${WIF_AUDIENCE_PREFIX}/aws-ecs" "GCP_WIF_SERVICE_ACCOUNT=${VERTEX_SA}"; do
+    VERTEX_ENV+=",{\"name\":\"${kv%%=*}\",\"value\":\"${kv#*=}\"}"
+  done
 fi
 SECRETS_JSON="[$(IFS=,; echo "${SECRETS[*]-}")]"
 if [[ ${#SECRETS[@]} -gt 0 ]]; then
@@ -78,17 +87,17 @@ endpoint_host() {
 }
 SERVICE_ARN="arn:aws:ecs:${AWS_REGION}:${ACCOUNT_ID}:service/${CLUSTER}/${APP_NAME}"
 if aws ecs describe-express-gateway-service --service-arn "$SERVICE_ARN" >/dev/null 2>&1; then
-  aws ecs update-express-gateway-service --service-arn "$SERVICE_ARN" --primary-container "$(container_json "$(endpoint_host)")" >/dev/null
+  aws ecs update-express-gateway-service --service-arn "$SERVICE_ARN" --task-role-arn "$TASK_ROLE_ARN" --primary-container "$(container_json "$(endpoint_host)")" >/dev/null
 else
   aws ecs create-express-gateway-service --cluster "$CLUSTER" --service-name "$APP_NAME" \
-    --execution-role-arn "arn:aws:iam::${ACCOUNT_ID}:role/${EXEC_ROLE}" \
+    --execution-role-arn "arn:aws:iam::${ACCOUNT_ID}:role/${EXEC_ROLE}" --task-role-arn "$TASK_ROLE_ARN" \
     --infrastructure-role-arn "arn:aws:iam::${ACCOUNT_ID}:role/${INFRA_ROLE}" \
     --primary-container "$(container_json)" --health-check-path "/" \
     --cpu 256 --memory 512 \
     --scaling-target '{"minTaskCount":1,"maxTaskCount":1}' >/dev/null
   # The URL only exists after creation; redeploy once with SPACE_HOST set to it.
   aws ecs wait services-stable --cluster "$CLUSTER" --services "$APP_NAME"
-  aws ecs update-express-gateway-service --service-arn "$SERVICE_ARN" --primary-container "$(container_json "$(endpoint_host)")" >/dev/null
+  aws ecs update-express-gateway-service --service-arn "$SERVICE_ARN" --task-role-arn "$TASK_ROLE_ARN" --primary-container "$(container_json "$(endpoint_host)")" >/dev/null
 fi
 
 echo "Waiting for service to become stable (a few minutes)..."

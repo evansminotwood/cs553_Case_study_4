@@ -10,7 +10,8 @@ reads **`[Remote API — Vertex AI gemini-3.8-flash]`**, so you can see which pr
 | Piece | What it does |
 |---|---|
 | `INFERENCE_PROVIDER`, `VERTEX_MODEL`, `GOOGLE_CLOUD_PROJECT`, `VERTEX_LOCATION` env vars | Select the provider and the model. The default stays `hf`, so the CS3 behavior is unchanged. |
-| `_get_vertex_client()` | Creates `google.genai.Client(vertexai=True, …)`, following the course's `vertex_ai_demo.py`. On Cloud Run it authenticates as the service's runtime service account (Application Default Credentials). Elsewhere it builds credentials from a service account key passed as base64 in `GCP_SA_KEY_B64`. |
+| `_get_vertex_client()` | Creates `google.genai.Client(vertexai=True, …)`, following the course's `vertex_ai_demo.py`. On Cloud Run it authenticates as the service's runtime service account (Application Default Credentials). |
+| `_federated_gcp_credentials()` | Azure and AWS have no GCP identity, so they use keyless **Workload Identity Federation**. The workload's own cloud identity is exchanged at Google STS for a token that impersonates the `vertex-invoker` service account. google-auth can't read ECS task credentials or the Container Apps identity endpoint on its own, so two small suppliers fetch them: the ECS task-role credentials from `169.254.170.2`, and the managed-identity token for `api://AzureADTokenExchange` from `IDENTITY_ENDPOINT`. |
 | `_vertex_stream()` | Converts the chat history to Gemini `Content` objects (system message → `system_instruction`, `assistant` → `model`). It calls `generate_content_stream` with the UI's temperature, top-p, and max tokens, using `thinking_level=LOW`, and yields text chunks. |
 | `respond()` | Uses the same streaming loop, Prometheus metrics, and failover as before; only the token source changes. In Vertex mode no Hugging Face sign-in is required. |
 
@@ -22,11 +23,21 @@ by this model. The app therefore requests `max_tokens + 2048` tokens, so the sli
 
 ## Cloud setup
 
-- `deploy/gcp_vertex_setup.sh` enables `aiplatform.googleapis.com` and grants `roles/aiplatform.user` to the Cloud Run
-  runtime service account. It also creates a `vertex-invoker` service account for use outside GCP.
-- `deploy/gcp_deploy.sh` sets `INFERENCE_PROVIDER=vertex`, `GOOGLE_CLOUD_PROJECT`, and `VERTEX_LOCATION` on the service.
-- Azure and AWS switch to Vertex only when `gcp-vertex-key.json` exists (gitignored). The key is stored as a Container Apps
-  secret or an SSM SecureString and reaches the app as `GCP_SA_KEY_B64`.
+No keys exist anywhere. The project's organization policy (`iam.disableServiceAccountKeyCreation`) forbids
+service account keys, so the Azure and AWS deployments use federation.
+
+- `deploy/gcp_vertex_setup.sh` does the following:
+  - Enables Vertex AI and grants `roles/aiplatform.user` to the Cloud Run runtime service account and to `vertex-invoker`.
+  - Creates the `cloud-workloads` identity pool with these providers:
+    - **`aws-ecs`**: an AWS provider for account `277416467085`. Its condition allows only the `blackjack-tutor-task-role` role.
+    - **`azure-v1` / `azure-v2`**: OIDC providers for the WPI Entra tenant (the v1 and v2 token issuers). Their condition allows only
+      the Container App's managed identity (`assertion.sub`).
+  - Grants only those principals `roles/iam.workloadIdentityUser` on `vertex-invoker`.
+- `deploy/gcp_deploy.sh` sets `INFERENCE_PROVIDER=vertex`, `GOOGLE_CLOUD_PROJECT`, and `VERTEX_LOCATION`.
+- `deploy/azure_deploy.sh` enables the app's system-assigned managed identity and sets `GCP_WIF_SOURCE=azure`, `GCP_WIF_AUDIENCE`
+  (the provider), and `GCP_WIF_SERVICE_ACCOUNT`.
+- `deploy/aws_deploy.sh` creates `blackjack-tutor-task-role`, a role with no AWS permissions that only provides an identity, and attaches it
+  to the ECS Express service as the task role. It sets `GCP_WIF_SOURCE=aws` and the matching audience and service account.
 - Cost: Vertex AI spend is covered by the existing GCP budget, which applies to all services on the project.
 
 ## Sample request and response (live Cloud Run deployment)
