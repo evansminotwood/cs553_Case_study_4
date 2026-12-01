@@ -18,7 +18,7 @@ gcloud artifacts repositories set-cleanup-policies "$REPO" --location "$REGION" 
   --policy=<(echo '[{"name":"keep-latest","action":{"type":"Keep"},"mostRecentVersions":{"keepCount":1}},{"name":"delete-old","action":{"type":"Delete"},"condition":{"tagState":"ANY"}}]')
 
 gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
-docker build --platform linux/amd64 --build-arg PRODUCT=api -t "$IMAGE" "$ROOT_DIR"
+docker build --platform linux/amd64 -t "$IMAGE" "$ROOT_DIR"
 docker push "$IMAGE"
 
 SECRET_ARGS=()

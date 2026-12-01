@@ -1,9 +1,7 @@
-# docker build --build-arg PRODUCT=api|local -t group10-<product> .
+# docker build -t blackjack-tutor .   (API product only; the CS3 local-model build was removed)
 FROM python:3.10-slim
 
-ARG PRODUCT=api
-ENV PRODUCT_MODE=${PRODUCT} \
-    DEBIAN_FRONTEND=noninteractive \
+ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     HF_HOME=/opt/hf-cache
 
@@ -14,13 +12,8 @@ RUN apt-get update && \
 
 WORKDIR /opt/app
 
-COPY requirements-api.txt requirements-local.txt ./
-RUN pip install --no-cache-dir -r requirements-${PRODUCT}.txt
-
-# Bake the model weights into the local image so the container starts offline.
-RUN if [ "$PRODUCT" = "local" ]; then \
-        python -c "from huggingface_hub import snapshot_download; snapshot_download('Qwen/Qwen3-0.6B')"; \
-    fi
+COPY requirements-api.txt ./
+RUN pip install --no-cache-dir -r requirements-api.txt
 
 COPY app.py entrypoint.sh ./
 RUN chmod +x entrypoint.sh

@@ -1,5 +1,4 @@
 import os
-import re
 import time
 from typing import Optional
 
@@ -7,11 +6,10 @@ import gradio as gr
 from huggingface_hub import InferenceClient
 from prometheus_client import Counter, Gauge, Histogram, Info, start_http_server
 
-PRODUCT_MODE = os.environ.get("PRODUCT_MODE", "api").strip().lower()
-if PRODUCT_MODE not in ("api", "local"):
-    raise ValueError(f"PRODUCT_MODE must be 'api' or 'local', got {PRODUCT_MODE!r}")
+# CS4 deploys only the API product; the CS3 local-model product (and the failover to
+# it) is removed because that container doesn't exist in the cloud deployments.
+PRODUCT_MODE = "api"  # metrics label
 
-LOCAL_MODEL = "Qwen/Qwen3-0.6B"
 REMOTE_MODEL = "openai/gpt-oss-20b"
 
 # CS4 extra credit: INFERENCE_PROVIDER=vertex sends remote requests to Vertex AI (Gemini)
@@ -21,7 +19,6 @@ VERTEX_MODEL = os.environ.get("VERTEX_MODEL", "gemini-3.8-flash")
 VERTEX_THINKING_HEADROOM = 2048
 if INFERENCE_PROVIDER == "vertex":
     REMOTE_MODEL = f"Vertex AI {VERTEX_MODEL}"
-LOCAL_PRODUCT_URL = os.environ.get("LOCAL_PRODUCT_URL", "http://gateway/local/")
 METRICS_PORT = int(os.environ.get("METRICS_PORT", "8000"))
 APP_PORT = int(os.environ.get("APP_PORT", "7860"))
 MOCK_OAUTH_TOKEN = "mock-oauth-token-for-local-dev"
@@ -38,11 +35,6 @@ ERRORS = Counter(
     "blackjack_errors_total",
     "Failed generations by backend and exception type",
     ["product", "backend", "error_type"],
-)
-FAILOVERS = Counter(
-    "blackjack_failovers_total",
-    "Requests that fell back from the remote API to the local model",
-    ["product"],
 )
 IN_PROGRESS = Gauge(
     "blackjack_requests_in_progress",
@@ -63,7 +55,7 @@ TTFT = Histogram(
 )
 OUTPUT_TOKENS = Counter(
     "blackjack_output_tokens_total",
-    "Tokens generated (remote: streamed chunks, local: tokenizer count)",
+    "Tokens generated (streamed chunks)",
     ["product", "backend"],
 )
 CONVERSATION_TURNS = Histogram(
@@ -72,38 +64,11 @@ CONVERSATION_TURNS = Histogram(
     ["product"],
     buckets=(0, 1, 2, 4, 6, 8, 12, 16, 24, 32, 64),
 )
-MODEL_LOAD_SECONDS = Gauge(
-    "blackjack_model_load_seconds",
-    "Seconds spent loading the local model at startup (0 if not loaded here)",
-    ["product"],
-)
 
-APP_INFO.info({"product": PRODUCT_MODE, "remote_model": REMOTE_MODEL, "local_model": LOCAL_MODEL})
-MODEL_LOAD_SECONDS.labels(PRODUCT_MODE).set(0)
+APP_INFO.info({"product": PRODUCT_MODE, "remote_model": REMOTE_MODEL})
 IN_PROGRESS.labels(PRODUCT_MODE).set(0)
-FAILOVERS.labels(PRODUCT_MODE)
-for _backend in ("remote", "local"):
-    for _status in ("success", "error"):
-        REQUESTS.labels(PRODUCT_MODE, _backend, _status)
-REQUESTS.labels(PRODUCT_MODE, "remote", "no_token")
-
-pipe = None
-if PRODUCT_MODE == "local":
-    import torch
-    from transformers import pipeline
-
-    _t0 = time.perf_counter()
-    pipe = pipeline(
-        "text-generation",
-        model=LOCAL_MODEL,
-        dtype="auto",
-        device="cuda" if torch.cuda.is_available() else "cpu",
-    )
-    MODEL_LOAD_SECONDS.labels(PRODUCT_MODE).set(time.perf_counter() - _t0)
-
-# Qwen3 thinks before answering by default, which takes minutes on a CPU.
-# /no_think turns that off; any leftover <think> block is stripped.
-THINK_RE = re.compile(r"<think>.*?(</think>\s*|$)", re.DOTALL)
+for _status in ("success", "error", "no_token"):
+    REQUESTS.labels(PRODUCT_MODE, "remote", _status)
 
 fancy_css = """
 @import url('https://fonts.googleapis.com/css2?family=Playfair+Display:wght@700&display=swap');
@@ -187,40 +152,6 @@ def build_messages(message, history, system_message):
     return messages
 
 
-def generate_on_this_container(
-    messages: list[dict],
-    max_tokens: int,
-    temperature: float,
-    top_p: float,
-) -> str:
-    messages = [dict(m) for m in messages]
-    if messages and messages[0]["role"] == "system":
-        messages[0]["content"] += " /no_think"
-    outputs = pipe(
-        messages,
-        max_new_tokens=int(max_tokens),
-        do_sample=True,
-        temperature=temperature,
-        top_p=top_p,
-    )
-    text = outputs[0]["generated_text"][-1]["content"]
-    OUTPUT_TOKENS.labels(PRODUCT_MODE, "local").inc(
-        len(pipe.tokenizer.encode(text, add_special_tokens=False))
-    )
-    return THINK_RE.sub("", text).strip()
-
-
-def local_generate(messages, max_tokens, temperature, top_p):
-    if pipe is not None:
-        return generate_on_this_container(messages, max_tokens, temperature, top_p)
-    # The API container has no torch; the model lives in the local container.
-    from gradio_client import Client
-
-    return Client(LOCAL_PRODUCT_URL, verbose=False).predict(
-        messages, int(max_tokens), float(temperature), float(top_p), api_name="/local_generate"
-    )
-
-
 _real_mocked_oauth_info = gr.oauth._get_mocked_oauth_info
 
 
@@ -246,20 +177,6 @@ def _resolve_token(hf_token):
 def _record_error(backend, exc):
     REQUESTS.labels(PRODUCT_MODE, backend, "error").inc()
     ERRORS.labels(PRODUCT_MODE, backend, type(exc).__name__).inc()
-
-
-def _run_local(messages, max_tokens, temperature, top_p):
-    start = time.perf_counter()
-    try:
-        response = local_generate(messages, max_tokens, temperature, top_p)
-    except Exception as exc:
-        _record_error("local", exc)
-        raise
-    elapsed = time.perf_counter() - start
-    TTFT.labels(PRODUCT_MODE, "local").observe(elapsed)
-    LATENCY.labels(PRODUCT_MODE, "local").observe(elapsed)
-    REQUESTS.labels(PRODUCT_MODE, "local", "success").inc()
-    return response
 
 
 _vertex_client = None
@@ -406,37 +323,24 @@ def respond(
     max_tokens,
     temperature,
     top_p,
-    use_local_model,
-    simulate_remote_outage,
     hf_token: Optional[gr.OAuthToken],
 ):
     messages = build_messages(message, history, system_message)
     CONVERSATION_TURNS.labels(PRODUCT_MODE).observe(len(history or []))
 
     with IN_PROGRESS.labels(PRODUCT_MODE).track_inprogress():
-        if use_local_model:
-            print("[MODE] local (manual)")
-
-            response = _run_local(messages, max_tokens, temperature, top_p)
-
-            yield f"🖥️ **[Local Model — {LOCAL_MODEL}]**\n\n{response}"
-            return
-
         token = _resolve_token(hf_token)
         if not token and INFERENCE_PROVIDER != "vertex":
             REQUESTS.labels(PRODUCT_MODE, "remote", "no_token").inc()
             yield "⚠️ Please log in with your Hugging Face account first."
             return
 
-        print(f"[MODE] api via {INFERENCE_PROVIDER} (with automatic failover)")
+        print(f"[MODE] api via {INFERENCE_PROVIDER}")
 
         start = time.perf_counter()
         first_token_at = None
         n_chunks = 0
         try:
-            if simulate_remote_outage:
-                raise RuntimeError("Simulated remote outage (demo toggle enabled)")
-
             if INFERENCE_PROVIDER == "vertex":
                 stream = _vertex_stream(messages, max_tokens, temperature, top_p)
             else:
@@ -456,17 +360,10 @@ def respond(
             LATENCY.labels(PRODUCT_MODE, "remote").observe(time.perf_counter() - start)
             OUTPUT_TOKENS.labels(PRODUCT_MODE, "remote").inc(n_chunks)
             REQUESTS.labels(PRODUCT_MODE, "remote", "success").inc()
-            return
         except Exception as exc:
             _record_error("remote", exc)
-            print(f"[FAILOVER] Remote API unavailable ({exc!r}); falling back to local model")
-
-        FAILOVERS.labels(PRODUCT_MODE).inc()
-        response = _run_local(messages, max_tokens, temperature, top_p)
-        yield (
-            "⚠️ **Remote API unavailable — automatically switched to the local model.**\n\n"
-            f"🖥️ **[Local Model — {LOCAL_MODEL}, fallback]**\n\n{response}"
-        )
+            print(f"[ERROR] Remote API call failed ({exc!r})")
+            yield "⚠️ **The model is temporarily unavailable.** Please try again in a moment."
 
 
 def build_demo():
@@ -504,14 +401,6 @@ def build_demo():
                 step=0.05,
                 label="Top-p (nucleus sampling)",
             ),
-            gr.Checkbox(
-                label="Use Local Model",
-                value=PRODUCT_MODE == "local",
-            ),
-            gr.Checkbox(
-                label="Simulate Remote Outage (Demo Failover)",
-                value=False,
-            ),
         ],
     )
 
@@ -533,14 +422,10 @@ def build_demo():
             chatbot.render()
 
             gr.Markdown(
-                "By default, requests go to the remote API and automatically fail over to the "
-                "local model if it's unavailable. Use **Additional inputs** to force the local "
-                "model, or simulate a remote outage to see the failover in action.",
+                f"Answers come from **{REMOTE_MODEL}**. Use **Additional inputs** to change "
+                "the system message, answer length, temperature, or top-p.",
                 elem_id="model-note",
             )
-
-        if pipe is not None:
-            gr.api(generate_on_this_container, api_name="local_generate")
 
     return demo
 

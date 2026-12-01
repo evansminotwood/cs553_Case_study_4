@@ -23,7 +23,7 @@ az group create -n "$RG" -l "$LOCATION" -o none
 az acr show -n "$ACR" -o none 2>/dev/null || az acr create -n "$ACR" -g "$RG" --sku Basic --admin-enabled true -o none
 
 az acr login -n "$ACR"
-docker build --platform linux/amd64 --build-arg PRODUCT=api -t "$IMAGE" "$ROOT_DIR"
+docker build --platform linux/amd64 -t "$IMAGE" "$ROOT_DIR"
 docker push "$IMAGE"
 
 az containerapp env show -n "$ENV_NAME" -g "$RG" -o none 2>/dev/null || \

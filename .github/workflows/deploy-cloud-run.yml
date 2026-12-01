@@ -34,7 +34,7 @@ jobs:
           IMAGE="${REGION}-docker.pkg.dev/${{ steps.auth.outputs.project_id }}/${REPO}/${SERVICE}"
           echo "IMAGE=${IMAGE}" >> "$GITHUB_ENV"
           gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
-          docker build --build-arg PRODUCT=api -t "${IMAGE}:${GITHUB_SHA}" -t "${IMAGE}:latest" .
+          docker build -t "${IMAGE}:${GITHUB_SHA}" -t "${IMAGE}:latest" .
           docker push --all-tags "${IMAGE}"
 
       - id: deploy

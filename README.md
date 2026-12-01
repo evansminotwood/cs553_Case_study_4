@@ -4,15 +4,15 @@ This is the **API product** from Case Study 3: the Case Study 1 Blackjack Tutor,
 with Prometheus metrics. It is deployed as a container to GCP Cloud Run, Azure Container Apps,
 and AWS ECS (Fargate).
 
-`app.py`, `Dockerfile`, and `entrypoint.sh` are unchanged from Case Study 3. The image is built with
-`--build-arg PRODUCT=api`, so it contains no torch or model weights (~155 MB) and listens on port 7860.
+`app.py`, `Dockerfile`, and `entrypoint.sh` come from Case Study 3, reduced to the API product. The image
+contains no torch or model weights (~159 MB) and listens on port 7860.
 
 ## Changes for the cloud
 
 | Change | Why |
 |---|---|
 | `requirements-api.txt`: `huggingface_hub>=0.34,<1` → `>=1,<2` | HF now routes `openai/gpt-oss-20b` to the `coreweave` provider, which the 0.x client rejects (`Provider 'coreweave' not supported`). |
-| Only the `api` container is deployed | Cloud free tiers have no GPU, and the CPU Qwen image is several GB. "Use Local Model" and automatic failover depend on the CS3 `local` container (`LOCAL_PRODUCT_URL`), so they return an error here. The remote API path is the product. |
+| Local-model product removed | Cloud free tiers have no GPU, and the CPU Qwen image is several GB. The CS3 "Use Local Model" and "Simulate Remote Outage" options, the failover to the local container, the `local` Docker build, and `requirements-local.txt` were removed because that container isn't deployed. If the remote model fails, the chat shows a short "temporarily unavailable" message. |
 | `HF_TOKEN` comes from each cloud's secret store | It was `secrets.env` on the VM in CS3. Outside a Space, Gradio's "Sign in" logs the visitor in as the owner of `HF_TOKEN`, as in CS3. |
 | No nginx gateway, ngrok, Prometheus, or Grafana | Each cloud provides its own HTTPS ingress and a public URL. The `/metrics` (:8000) and node exporter (:9100) ports still run in the container but aren't exposed. |
 | Cloud Run `--max-instances 1` | Gradio keeps the login session in process memory, so a second instance would lose it. |
@@ -44,7 +44,7 @@ Regions: GCP `us-east1`. AWS `us-east-2`, because the account's organization pol
 Run locally:
 
 ```bash
-docker build --platform linux/amd64 --build-arg PRODUCT=api -t blackjack-tutor .
+docker build --platform linux/amd64 -t blackjack-tutor .
 docker run --rm -p 7860:7860 --env-file .env blackjack-tutor   # http://localhost:7860
 ```
 

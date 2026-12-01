@@ -13,7 +13,7 @@ reads **`[Remote API — Vertex AI gemini-3.8-flash]`**, so you can see which pr
 | `_get_vertex_client()` | Creates `google.genai.Client(vertexai=True, …)`, following the course's `vertex_ai_demo.py`. On Cloud Run it authenticates as the service's runtime service account (Application Default Credentials). |
 | `_federated_gcp_credentials()` | Azure and AWS have no GCP identity, so they use keyless **Workload Identity Federation**. The workload's own cloud identity is exchanged at Google STS for a token that impersonates the `vertex-invoker` service account. google-auth can't read ECS task credentials or the Container Apps identity endpoint on its own, so two small suppliers fetch them: the ECS task-role credentials from `169.254.170.2`, and the managed-identity token for `api://AzureADTokenExchange` from `IDENTITY_ENDPOINT`. |
 | `_vertex_stream()` | Converts the chat history to Gemini `Content` objects (system message → `system_instruction`, `assistant` → `model`). It calls `generate_content_stream` with the UI's temperature, top-p, and max tokens, using `thinking_level=LOW`, and yields text chunks. |
-| `respond()` | Uses the same streaming loop, Prometheus metrics, and failover as before; only the token source changes. In Vertex mode no Hugging Face sign-in is required. |
+| `respond()` | Uses the same streaming loop and Prometheus metrics as before; only the token source changes. In Vertex mode no Hugging Face sign-in is required. |
 
 Dependency: `google-genai>=2.30,<3`. The 3.x releases require Python 3.11, and the CS3 image uses `python:3.10-slim`.
 

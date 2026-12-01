@@ -18,7 +18,7 @@ aws ecr describe-repositories --repository-names "$APP_NAME" >/dev/null 2>&1 || 
 aws ecr put-lifecycle-policy --repository-name "$APP_NAME" --lifecycle-policy-text \
   '{"rules":[{"rulePriority":1,"selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":1},"action":{"type":"expire"}}]}' >/dev/null
 aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY"
-docker build --platform linux/amd64 --build-arg PRODUCT=api --provenance=false -t "$IMAGE" "$ROOT_DIR"
+docker build --platform linux/amd64 --provenance=false -t "$IMAGE" "$ROOT_DIR"
 docker push "$IMAGE"
 
 # --- IAM: task execution role (pull from ECR, write logs, read SSM secret) ---
