@@ -43,24 +43,24 @@ service account keys, so the Azure and AWS deployments use federation.
 ## Sample request and response (live Cloud Run deployment)
 
 Request: Gradio's HTTP API. Inputs are the message, the chat history, the system message, max tokens, temperature,
-top-p, use-local-model, and simulate-outage.
+and top-p.
 
 ```bash
 URL=https://blackjack-tutor-427281975757.us-east1.run.app
 
 curl -s -X POST "$URL/gradio_api/call/respond" -H 'Content-Type: application/json' -d '{
   "data": ["I have a pair of 8s and the dealer shows a 10. What should I do? Answer in 3 short sentences.",
-           [], "You are a friendly, patient Blackjack tutor.", 256, 0.7, 0.95, false, false]}'
-# {"event_id":"2503ed8e9f3046f6907f4359bb34b631"}
+           [], "You are a friendly, patient Blackjack tutor.", 256, 0.7, 0.95]}'
+# {"event_id":"8d41ea6485a0455682822c0e2c7eb1a4"}
 
-curl -sN "$URL/gradio_api/call/respond/2503ed8e9f3046f6907f4359bb34b631"
+curl -sN "$URL/gradio_api/call/respond/8d41ea6485a0455682822c0e2c7eb1a4"
 ```
 
 Response (final server-sent event):
 
 ```
 event: complete
-data: ["🌐 **[Remote API — Vertex AI gemini-3.8-flash]**\n\nYou should split your pair of 8s into two separate hands, even against the dealer's strong 10. A total of 16 is the worst hand in blackjack, so you never want to keep them together. Splitting gives you two fresh chances to build much better hands starting from an 8!", null]
+data: ["🌐 **[Remote API — Vertex AI gemini-3.8-flash]**\n\nYou should definitely split your pair of 8s. Starting with a total of 16 is very tough, but splitting gives you two fresh chances to build much stronger hands. It might feel scary against a 10, but the math proves it is your best move!", null]
 ```
 
-Server log for the request (Cloud Logging): `[MODE] api via vertex (with automatic failover)`.
+Server log for the request (Cloud Logging): `[MODE] api via vertex`.
